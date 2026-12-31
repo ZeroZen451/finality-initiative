@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Archive Access</title>
+  <style>
+    /* Bare-bones outline for testing logic before styling */
+    body {
+      max-width: 680px;
+      margin: 40px auto;
+      padding: 0 16px;
+      font-family: system-ui, sans-serif;
+      line-height: 1.5;
+    }
+    form { display: flex; gap: 8px; margin-bottom: 10px; }
+    input { flex: 1; padding: 8px 10px; font-size: 1rem; }
+    button { padding: 8px 14px; font-size: 1rem; cursor: pointer; }
+    .status { min-height: 1.4em; margin-bottom: 14px; font-weight: 500; }
+    .note {
+      font-size: 0.9rem;
+      padding: 10px 12px;
+      border: 1px solid #ccc;
+      margin-bottom: 20px;
+    }
+    .tier { margin-top: 20px; }
+    .msg-card {
+      border: 1px solid #999;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      white-space: pre-wrap;
+    }
+    .msg-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 6px;
+    }
+    .msg-label { font-size: 0.8rem; font-weight: 700; text-transform: uppercase; }
+    .close-btn { padding: 2px 8px; font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+  <h1>Archive Terminal</h1>
+
+  <details class="note">
+    <summary>How to access messages</summary>
+    <p>
+      <strong>Step 1:</strong> Enter the base passphrase to unlock the general message and reveal
+      the bonus terminal. A highest-clearance passphrase entered here also unlocks all records at once.
+    </p>
+    <p>
+      <strong>Step 2:</strong> Enter one or more unique bonus passphrases to unlock additional messages.
+      Passphrases are <strong>case-sensitive</strong>. Unlocked messages stay visible for this tab until
+      you close them or close the tab; re-entering a code after closing brings it back.
+    </p>
+  </details>
+
+  <!-- Tier 1: Base or Highest Clearance -->
+  <section id="tier1" class="tier">
+    <form id="baseForm">
+      <input
+        id="baseInput"
+        type="password"
+        placeholder="Enter base or highest-clearance passphrase..."
+        autocomplete="off"
+        spellcheck="false"
+        required
+      />
+      <button id="baseBtn" type="submit">Unlock</button>
+    </form>
+    <div id="baseStatus" class="status"></div>
+    <div id="baseOutput"></div>
+  </section>
+
+  <!-- Tier 2: Bonus Codes (revealed after Tier 1 or Master unlock) -->
+  <section id="tier2" class="tier" hidden>
+    <hr />
+    <form id="bonusForm">
+      <input
+        id="bonusInput"
+        type="password"
+        placeholder="Enter bonus or highest-clearance passphrase..."
+        autocomplete="off"
+        spellcheck="false"
+        required
+      />
+      <button id="bonusBtn" type="submit">Add Bonus</button>
+    </form>
+    <div id="bonusStatus" class="status"></div>
+    <div id="bonusOutput"></div>
+  </section>
+
+  <script>
+    // =========================================================================
+    // ENCRYPTED PAYLOADS
+    // Replace these placeholders after running generateArchiveBlobs() in F12.
+    // =========================================================================
+    const ARCHIVE_DATA = {
+      // Single message object unlocked by the BASE password
+      base: null,
+
+      // Array of single message objects, each unlocked by a UNIQUE password
+      bonus: [
+        // { salt: "...", iv: "...", data: "..." },
+      ],
+
+      // Array of ALL message objects (base + all bonus), unlocked by MASTER password
+      master: null
+    };
+
+    const ITERATIONS = 250000;
+    const SESSION_KEY = "archive_unlocked_v1";
+
+    const toB64 = (buf) => {
+      let bin = "";
+      new Uint8Array(buf).forEach((b) => (bin += String.fromCharCode(b)));
+      return btoa(bin);
+    };
+
+    const fromB64 = (str) => Uint8Array.from(atob(str), (c) => c.charCodeAt(0));
+
+    async function deriveKey(password, salt) {
+      const material = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(password),
+        "PBKDF2",
+        false,
+        ["deriveKey"]
+      );
+      return crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt, iterations: ITERATIONS, hash: "SHA-256" },
+        material,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+    }
+
+    async function encryptJSON(password, obj) {
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const key = await deriveKey(password, salt);
+      const encoded = new TextEncoder().encode(JSON.stringify(obj));
+      const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, encoded);
+      return { salt: toB64(salt), iv: toB64(iv), data: toB64(encrypted) };
+    }
+
+    async function decryptJSON(password, entry) {
+      const key = await deriveKey(password, fromB64(entry.salt));
+      const decrypted = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: fromB64(entry.iv) },
+        key,
+        fromB64(entry.data)
+      );
+      return JSON.parse(new TextDecoder().decode(decrypted));
+    }
+
+    // -------------------------------------------------------------------------
+    // HELPER: Run in browser console (F12) on localhost or HTTPS
+    // -------------------------------------------------------------------------
+    window.generateArchiveBlobs = async function () {
+      const baseConfig = {
+        password: "REPLACE_BASE_PASSWORD",
+        message: {
+          id: "general",
+          tier: "base",
+          label: "General Message",
+          body: "Placeholder general message for anyone with base clearance."
+        }
+      };
+
+      const bonusConfigs = [
+        {
+          password: "REPLACE_BONUS_PASSWORD_1",
+          message: {
+            id: "bonus-1",
+            tier: "bonus",
+            label: "Bonus Message #1",
+            body: "Placeholder bonus message 1."
+          }
+        },
+        {
+          password: "REPLACE_BONUS_PASSWORD_2",
+          message: {
+            id: "bonus-2",
+            tier: "bonus",
+            label: "Bonus Message #2",
+            body: "Placeholder bonus message 2."
+          }
+        }
+      ];
+
+      const masterPassword = "REPLACE_MASTER_PASSWORD";
+      const allMessages = [baseConfig.message, ...bonusConfigs.map((x) => x.message)];
+
+      const result = {
+        base: await encryptJSON(baseConfig.password, baseConfig.message),
+        bonus: await Promise.all(
+          bonusConfigs.map((x) => encryptJSON(x.password, x.message))
+        ),
+        master: await encryptJSON(masterPassword, allMessages)
+      };
+
+      console.log("const ARCHIVE_DATA = " + JSON.stringify(result, null, 2) + ";");
+      return result;
+    };
+
+    // -------------------------------------------------------------------------
+    // SESSION PERSISTENCE & RENDERING
+    // -------------------------------------------------------------------------
+    const tier2El = document.getElementById("tier2");
+    const baseOutput = document.getElementById("baseOutput");
+    const bonusOutput = document.getElementById("bonusOutput");
+
+    function loadSessionStore() {
+      try {
+        return JSON.parse(sessionStorage.getItem(SESSION_KEY) || "{}");
+      } catch {
+        return {};
+      }
+    }
+
+    function saveSessionStore(store) {
+      try {
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify(store));
+      } catch {}
+    }
+
+    function removeCard(id) {
+      const existing = document.querySelector(`[data-msg-id="${CSS.escape(id)}"]`);
+      if (existing) existing.remove();
+
+      const store = loadSessionStore();
+      delete store[id];
+      saveSessionStore(store);
+    }
+
+    function renderMessage(msg, { persist = true } = {}) {
+      if (!msg || !msg.id) return false;
+
+      if (msg.tier === "base") {
+        tier2El.hidden = false;
+      }
+
+      const target = msg.tier === "base" ? baseOutput : bonusOutput;
+      const alreadyRendered = target.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
+
+      if (persist) {
+        const store = loadSessionStore();
+        store[msg.id] = msg;
+        saveSessionStore(store);
+      }
+
+      if (alreadyRendered) return false;
+
+      const card = document.createElement("div");
+      card.className = "msg-card";
+      card.dataset.msgId = msg.id;
+
+      const header = document.createElement("div");
+      header.className = "msg-header";
+
+      const label = document.createElement("span");
+      label.className = "msg-label";
+      label.textContent = msg.label || "Message";
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "close-btn";
+      closeBtn.textContent = "Close";
+      closeBtn.addEventListener("click", () => removeCard(msg.id));
+
+      const body = document.createElement("div");
+      body.textContent = msg.body;
+
+      header.appendChild(label);
+      header.appendChild(closeBtn);
+      card.appendChild(header);
+      card.appendChild(body);
+      target.appendChild(card);
+      return true;
+    }
+
+    // Restore unlocked messages for this tab on load / refresh
+    (() => {
+      const store = loadSessionStore();
+      for (const msg of Object.values(store)) {
+        renderMessage(msg, { persist: false });
+      }
+    })();
+
+    // -------------------------------------------------------------------------
+    // TIER 1: BASE OR MASTER
+    // -------------------------------------------------------------------------
+    const baseForm = document.getElementById("baseForm");
+    const baseInput = document.getElementById("baseInput");
+    const baseBtn = document.getElementById("baseBtn");
+    const baseStatus = document.getElementById("baseStatus");
+
+    baseForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const code = baseInput.value; // Exact, case-sensitive match
+      if (!code) return;
+
+      baseBtn.disabled = true;
+      baseStatus.textContent = "Checking...";
+
+      let unlockedAny = false;
+
+      if (ARCHIVE_DATA.master) {
+        try {
+          const allMsgs = await decryptJSON(code, ARCHIVE_DATA.master);
+          if (Array.isArray(allMsgs)) {
+            for (const msg of allMsgs) {
+              if (renderMessage(msg)) unlockedAny = true;
+            }
+            tier2El.hidden = false;
+            baseStatus.textContent = "Highest clearance verified.";
+            baseInput.value = "";
+            baseBtn.disabled = false;
+            return;
+          }
+        } catch {}
+      }
+
+      if (ARCHIVE_DATA.base) {
+        try {
+          const msg = await decryptJSON(code, ARCHIVE_DATA.base);
+          renderMessage(msg);
+          unlockedAny = true;
+          baseStatus.textContent = "Base clearance verified.";
+          baseInput.value = "";
+        } catch {}
+      }
+
+      if (!unlockedAny) {
+        baseStatus.textContent = "Invalid passphrase (case-sensitive).";
+      }
+
+      baseBtn.disabled = false;
+    });
+
+    // -------------------------------------------------------------------------
+    // TIER 2: BONUS OR MASTER
+    // -------------------------------------------------------------------------
+    const bonusForm = document.getElementById("bonusForm");
+    const bonusInput = document.getElementById("bonusInput");
+    const bonusBtn = document.getElementById("bonusBtn");
+    const bonusStatus = document.getElementById("bonusStatus");
+
+    bonusForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const code = bonusInput.value; // Exact, case-sensitive match
+      if (!code) return;
+
+      bonusBtn.disabled = true;
+      bonusStatus.textContent = "Checking...";
+
+      let added = 0;
+
+      if (ARCHIVE_DATA.master) {
+        try {
+          const allMsgs = await decryptJSON(code, ARCHIVE_DATA.master);
+          if (Array.isArray(allMsgs)) {
+            for (const msg of allMsgs) {
+              if (renderMessage(msg)) added++;
+            }
+            bonusStatus.textContent = added
+              ? `Restored/unlocked ${added} record(s).`
+              : "All records are already open.";
+            bonusInput.value = "";
+            bonusBtn.disabled = false;
+            return;
+          }
+        } catch {}
+      }
+
+      for (const entry of ARCHIVE_DATA.bonus) {
+        try {
+          const msg = await decryptJSON(code, entry);
+          if (renderMessage(msg)) added++;
+        } catch {}
+      }
+
+      if (added > 0) {
+        bonusStatus.textContent = `Unlocked ${added} bonus message(s).`;
+        bonusInput.value = "";
+      } else {
+        bonusStatus.textContent = "No bonus message matched (case-sensitive).";
+      }
+
+      bonusBtn.disabled = false;
+    });
+  </script>
+</body>
+</html>
